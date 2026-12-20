@@ -118,6 +118,21 @@
     border-radius:10px; font-size:13px; color:var(--text-dim); cursor:pointer;
   }
   .fmt-row button.active{border-color:var(--accent); color:var(--accent); background:var(--accent-dim);}
+  .fmt-row button[disabled]{opacity:.35; pointer-events:none;}
+
+  .shape-row{display:flex; gap:8px;}
+  .shape-row button{
+    all:unset; flex:1; text-align:center; padding:10px 4px; border:1px solid var(--line);
+    border-radius:10px; font-size:13px; color:var(--text-dim); cursor:pointer;
+  }
+  .shape-row button .glyph{
+    display:block; margin:0 auto 6px; width:20px; height:20px;
+    border:1.5px solid currentColor; border-radius:2px;
+  }
+  .shape-row button .glyph.circle{border-radius:50%;}
+  .shape-row button.active{border-color:var(--accent); color:var(--accent); background:var(--accent-dim);}
+  .shape-note{display:none; font-size:12px; color:var(--text-dim); margin-top:8px;}
+  .shape-note.show{display:block;}
 
   .quality-row{display:none; align-items:center; gap:10px; margin-top:10px;}
   .quality-row.show{display:flex;}
@@ -166,6 +181,12 @@
   .ctx-menu button:active{background:var(--panel-2);}
   .ctx-menu button + button{border-top:1px solid var(--line);}
   .ctx-menu button svg{width:15px; height:15px; flex:0 0 auto; color:var(--text-dim);}
+  .ctx-menu button[disabled]{color:var(--text-dim); pointer-events:none;}
+  .ctx-menu .swatch{
+    width:15px; height:15px; flex:0 0 auto; border-radius:4px;
+    border:1px solid var(--line); display:inline-block;
+  }
+  .ctx-menu .ctx-code{margin-left:auto; font-size:12px; color:var(--text-dim);}
   .ctx-menu .ctx-label{
     padding:9px 16px 4px; font-size:11px; color:var(--text-dim); letter-spacing:.02em;
   }
@@ -207,6 +228,13 @@
     <button class="ratio-btn" data-w="16" data-h="9"><span class="shape" style="width:22px;height:12.4px;"></span>16:9</button>
     <button class="ratio-btn" data-w="0" data-h="0">自由</button>
   </div>
+
+  <h2>切り抜き形状</h2>
+  <div class="shape-row" id="shapeRow">
+    <button class="active" data-shape="rect"><span class="glyph"></span>四角</button>
+    <button data-shape="circle"><span class="glyph circle"></span>丸</button>
+  </div>
+  <div class="shape-note" id="shapeNote">丸のときは、丸の内側だけを透明背景のPNGで保存します</div>
 
   <h2>サイズ</h2>
   <div class="mode-toggle" id="sizeModeToggle">
@@ -258,6 +286,15 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 8a8 8 0 1 1-1.2 6.3"/><path d="M3 4v5h5"/></svg>
     左へ90°回転
   </button>
+  <button data-action="bg-to-canvas" id="ctxBgBtn">
+    <span class="swatch" id="ctxBgSwatch"></span>
+    画像の背景色をキャンバス色にする
+    <span class="ctx-code" id="ctxBgCode"></span>
+  </button>
+  <button data-action="bg-reset">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 8a8 8 0 1 1-1.2 6.3"/><path d="M3 4v5h5"/></svg>
+    キャンバス色を初期色に戻す
+  </button>
 </div>
 
 <script>
@@ -283,6 +320,28 @@
   let pxW = 1414, pxH = 1414;  // final output pixel size (also used as the default selection size)
   let format = 'png';
   let quality = 0.92;
+  let cropShape = 'rect';            // 'rect' | 'circle'
+  const DEFAULT_CANVAS_BG = '#0d0d0f';
+  let canvasBg = DEFAULT_CANVAS_BG;  // canvas (backmost) color behind the image
+
+  // Persist only the shape / canvas color (the rest of the settings keep
+  // their previous non-persisted behavior).
+  const SETTINGS_KEY = 'dot-crop-settings';
+  function loadPersistedSettings(){
+    try{
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if(!raw) return;
+      const data = JSON.parse(raw);
+      if(data.shape === 'circle' || data.shape === 'rect') cropShape = data.shape;
+      if(typeof data.canvasBg === 'string' && /^#[0-9a-fA-F]{6}$/.test(data.canvasBg)) canvasBg = data.canvasBg;
+    }catch(e){ /* storage unavailable -- keep defaults */ }
+  }
+  function savePersistedSettings(){
+    try{
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ shape: cropShape, canvasBg }));
+    }catch(e){ /* storage unavailable */ }
+  }
+  loadPersistedSettings();
 
   const hint = document.getElementById('hint');
 
@@ -371,7 +430,7 @@
     targetCtx.save();
     targetCtx.setTransform(1,0,0,1,0,0);
     targetCtx.clearRect(0,0,canvas.width,canvas.height);
-    targetCtx.fillStyle = '#0d0d0f';
+    targetCtx.fillStyle = canvasBg;
     targetCtx.fillRect(0,0,canvas.width,canvas.height);
     targetCtx.restore();
 
@@ -390,7 +449,13 @@
       targetCtx.globalCompositeOperation = 'difference';
       targetCtx.strokeStyle = '#ffffff';
       targetCtx.lineWidth = 1;
-      targetCtx.strokeRect(Math.round(b.x)+0.5, Math.round(b.y)+0.5, Math.round(b.w)-1, Math.round(b.h)-1);
+      if(cropShape === 'circle'){
+        targetCtx.beginPath();
+        targetCtx.ellipse(b.x + b.w/2, b.y + b.h/2, Math.max(0.5, b.w/2 - 0.5), Math.max(0.5, b.h/2 - 0.5), 0, 0, Math.PI*2);
+        targetCtx.stroke();
+      } else {
+        targetCtx.strokeRect(Math.round(b.x)+0.5, Math.round(b.y)+0.5, Math.round(b.w)-1, Math.round(b.h)-1);
+      }
       targetCtx.restore();
     }
   }
@@ -581,6 +646,7 @@
   const qualityLabel = document.getElementById('qualityLabel');
   fmtButtons.forEach(btn=>{
     btn.addEventListener('click', ()=>{
+      if(cropShape === 'circle' && btn.dataset.fmt !== 'png') return;
       fmtButtons.forEach(b=>b.classList.remove('active'));
       btn.classList.add('active');
       format = btn.dataset.fmt;
@@ -591,6 +657,33 @@
     quality = parseFloat(qualityInput.value);
     qualityLabel.textContent = Math.round(quality*100) + '%';
   });
+
+  // crop shape buttons （四角／丸） -- 丸 forces transparent PNG export
+  const shapeButtons = Array.from(document.querySelectorAll('#shapeRow button'));
+  const shapeNote = document.getElementById('shapeNote');
+  function applyShapeUI(){
+    shapeButtons.forEach(b=>b.classList.toggle('active', b.dataset.shape === cropShape));
+    const circle = cropShape === 'circle';
+    shapeNote.classList.toggle('show', circle);
+    fmtButtons.forEach(b=>{
+      const locked = circle && b.dataset.fmt !== 'png';
+      b.disabled = locked;
+      if(circle) b.classList.toggle('active', b.dataset.fmt === 'png');
+    });
+    if(circle){
+      format = 'png';
+      qualityRow.classList.remove('show');
+    }
+    render();
+  }
+  shapeButtons.forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      cropShape = btn.dataset.shape;
+      savePersistedSettings();
+      applyShapeUI();
+    });
+  });
+  applyShapeUI();
 
   // apply crop size -- creates/resets the crop selection in IMAGE-SPACE,
   // centered on whatever is currently at the middle of the view.
@@ -679,6 +772,7 @@
     if(pointers.size === 1){
       startSingleGesture(e.pointerId);
     } else if(pointers.size === 2){
+      cancelLongPress();
       const ctxType = gesture ? gesture.ctx : 'canvas';
       startDoubleGesture(ctxType);
     }
@@ -833,7 +927,44 @@
   // ---------------- right-click context menu ----------------
   const ctxMenu = document.getElementById('ctxMenu');
   const ctxLabel = document.getElementById('ctxLabel');
+  const ctxBgBtn = document.getElementById('ctxBgBtn');
+  const ctxBgSwatch = document.getElementById('ctxBgSwatch');
+  const ctxBgCode = document.getElementById('ctxBgCode');
   let ctxZone = null; // 'rect' | 'canvas'
+  let ctxOpenedAt = 0;
+  let detectedBg = null; // '#rrggbb' | null
+
+  // Detect the loaded image's background color by sampling its border pixels
+  // (on a downscaled copy) and taking the most common color bucket's average.
+  function detectBackgroundColor(){
+    if(!hasImage || !img) return null;
+    const maxSide = 128;
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const w = Math.max(1, Math.round(img.naturalWidth * scale));
+    const h = Math.max(1, Math.round(img.naturalHeight * scale));
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const cctx = c.getContext('2d', { willReadFrequently: true });
+    cctx.drawImage(img, 0, 0, w, h);
+    let data;
+    try{ data = cctx.getImageData(0, 0, w, h).data; }catch(e){ return null; }
+    const buckets = new Map();
+    function sample(x, y){
+      const i = (y * w + x) * 4;
+      if(data[i+3] < 128) return; // skip (mostly) transparent pixels
+      const key = ((data[i] >> 4) << 8) | ((data[i+1] >> 4) << 4) | (data[i+2] >> 4);
+      let b = buckets.get(key);
+      if(!b){ b = { n:0, r:0, g:0, b:0 }; buckets.set(key, b); }
+      b.n++; b.r += data[i]; b.g += data[i+1]; b.b += data[i+2];
+    }
+    for(let x = 0; x < w; x++){ sample(x, 0); sample(x, h-1); }
+    for(let y = 1; y < h-1; y++){ sample(0, y); sample(w-1, y); }
+    let best = null;
+    for(const b of buckets.values()){ if(!best || b.n > best.n) best = b; }
+    if(!best) return null;
+    const hex = (v)=>Math.round(v / best.n).toString(16).padStart(2, '0');
+    return '#' + hex(best.r) + hex(best.g) + hex(best.b);
+  }
 
   function closeContextMenu(){
     ctxMenu.classList.remove('open');
@@ -845,7 +976,12 @@
     closeSettingsPanel();
     ctxZone = zone;
     ctxLabel.textContent = zone === 'rect' ? 'トリミング枠を回転' : 'キャンバスを回転';
+    detectedBg = detectBackgroundColor();
+    ctxBgBtn.disabled = !detectedBg;
+    ctxBgSwatch.style.background = detectedBg || 'transparent';
+    ctxBgCode.textContent = detectedBg || '';
     ctxMenu.classList.add('open');
+    ctxOpenedAt = Date.now();
     // clamp inside the viewport
     const r = ctxMenu.getBoundingClientRect();
     const maxX = window.innerWidth - r.width - 8;
@@ -867,7 +1003,19 @@
     const btn = e.target.closest('button');
     if(!btn) return;
     const action = btn.dataset.action;
-    if(ctxZone === 'rect'){
+    if(action === 'bg-to-canvas'){
+      if(detectedBg){
+        canvasBg = detectedBg;
+        savePersistedSettings();
+        render();
+        toast('キャンバス色を ' + detectedBg + ' にしました');
+      }
+    } else if(action === 'bg-reset'){
+      canvasBg = DEFAULT_CANVAS_BG;
+      savePersistedSettings();
+      render();
+      toast('キャンバス色を初期色に戻しました');
+    } else if(ctxZone === 'rect'){
       rotateCropRect();
     } else if(ctxZone === 'canvas'){
       rotateCanvasView(action === 'rotate-right' ? 90 : -90);
@@ -876,11 +1024,37 @@
   });
 
   document.addEventListener('click', (e)=>{
+    if(Date.now() - ctxOpenedAt < 700) return;
     if(ctxMenu.classList.contains('open') && !ctxMenu.contains(e.target)) closeContextMenu();
   });
   document.addEventListener('keydown', (e)=>{ if(e.key === 'Escape') closeContextMenu(); });
   window.addEventListener('blur', closeContextMenu);
   canvas.addEventListener('pointerdown', ()=>{ if(ctxMenu.classList.contains('open')) closeContextMenu(); });
+
+  // Long-press on the loaded image opens the same menu as right-click.
+  let longPressTimer = null;
+  let longPressStart = null;
+  function cancelLongPress(){
+    if(longPressTimer){ clearTimeout(longPressTimer); longPressTimer = null; }
+    longPressStart = null;
+  }
+  canvas.addEventListener('pointerdown', (e)=>{
+    if(!hasImage || e.pointerType === 'mouse' || pointers.size !== 1) return;
+    longPressStart = { x: e.clientX, y: e.clientY };
+    const pos = getPos(e);
+    longPressTimer = setTimeout(()=>{
+      longPressTimer = null;
+      const hit = hitTestRect(pos);
+      const zone = (hit.zone === 'body' || hit.zone === 'corner') ? 'rect' : 'canvas';
+      if(navigator.vibrate) navigator.vibrate(10);
+      openContextMenu(longPressStart.x, longPressStart.y, zone);
+    }, 550);
+  });
+  canvas.addEventListener('pointermove', (e)=>{
+    if(longPressStart && Math.hypot(e.clientX - longPressStart.x, e.clientY - longPressStart.y) > 10) cancelLongPress();
+  });
+  canvas.addEventListener('pointerup', cancelLongPress);
+  canvas.addEventListener('pointercancel', cancelLongPress);
 
   // ---------------- save ----------------
   // Crops directly from the original image data -- never from a screen capture --
@@ -925,14 +1099,21 @@
     const outCtx = outCanvas.getContext('2d');
     outCtx.imageSmoothingEnabled = true;
     outCtx.imageSmoothingQuality = 'high';
-    if(format !== 'png'){
+    const circle = cropShape === 'circle';
+    const saveFormat = circle ? 'png' : format;
+    if(circle){
+      // Only the ellipse interior is kept; corners stay transparent.
+      outCtx.beginPath();
+      outCtx.ellipse(pxW/2, pxH/2, pxW/2, pxH/2, 0, 0, Math.PI*2);
+      outCtx.clip();
+    } else if(saveFormat !== 'png'){
       outCtx.fillStyle = '#ffffff';
       outCtx.fillRect(0,0,pxW,pxH);
     }
     outCtx.drawImage(oriented, 0, 0, oriented.width, oriented.height, 0, 0, pxW, pxH);
 
-    const mime = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
-    const ext = format === 'jpeg' ? 'jpg' : format;
+    const mime = saveFormat === 'png' ? 'image/png' : saveFormat === 'webp' ? 'image/webp' : 'image/jpeg';
+    const ext = saveFormat === 'jpeg' ? 'jpg' : saveFormat;
     outCanvas.toBlob((blob)=>{
       if(!blob){ toast('書き出しに失敗しました'); return; }
       const url = URL.createObjectURL(blob);
@@ -944,7 +1125,7 @@
       a.remove();
       setTimeout(()=>URL.revokeObjectURL(url), 4000);
       toast(`保存しました (${pxW}×${pxH})`);
-    }, mime, format === 'png' ? undefined : quality);
+    }, mime, saveFormat === 'png' ? undefined : quality);
   }
 
   // ---------------- init ----------------
