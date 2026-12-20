@@ -291,6 +291,10 @@
     画像の背景色をキャンバス色にする
     <span class="ctx-code" id="ctxBgCode"></span>
   </button>
+  <button data-action="save-crop" id="ctxSaveBtn">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/></svg>
+    トリミングして保存
+  </button>
   <button data-action="bg-reset">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 8a8 8 0 1 1-1.2 6.3"/><path d="M3 4v5h5"/></svg>
     キャンバス色を初期色に戻す
@@ -1124,6 +1128,7 @@
   const ctxBgBtn = document.getElementById('ctxBgBtn');
   const ctxBgSwatch = document.getElementById('ctxBgSwatch');
   const ctxBgCode = document.getElementById('ctxBgCode');
+  const ctxSaveBtn = document.getElementById('ctxSaveBtn');
   let ctxZone = null; // 'rect' | 'canvas'
   let ctxOpenedAt = 0;
   let detectedBg = null; // '#rrggbb' | null
@@ -1169,7 +1174,9 @@
     closeFileMenu();
     closeSettingsPanel();
     ctxZone = zone;
-    ctxLabel.textContent = zone === 'rect' ? 'トリミング枠を回転' : 'キャンバスを回転';
+    ctxLabel.textContent = zone === 'rect' ? 'トリミング枠' : 'キャンバスを回転';
+    // 「トリミングして保存」は枠内長押し／右クリックのときだけ出す
+    ctxSaveBtn.style.display = zone === 'rect' ? '' : 'none';
     detectedBg = detectBackgroundColor();
     ctxBgBtn.disabled = !detectedBg;
     ctxBgSwatch.style.background = detectedBg || 'transparent';
@@ -1204,6 +1211,8 @@
         render();
         toast('キャンバス色を ' + detectedBg + ' にしました');
       }
+    } else if(action === 'save-crop'){
+      doSave();
     } else if(action === 'bg-reset'){
       canvasBg = DEFAULT_CANVAS_BG;
       savePersistedSettings();
@@ -1273,18 +1282,29 @@
     // (can-badge crop), so this is the primary path: the outside-image
     // surround exports filled with the background color (in circle mode
     // the fill lands inside the ellipse clip; corners stay transparent),
-    // with no flat missing chords / shifted content. Filling only the
-    // outside-image strips preserves real transparency of the source
-    // image itself.
+    // with no flat missing chords / shifted content.
+    //
+    // Seam fix: when the frame extends outside the image, underfill the
+    // WHOLE raw canvas with canvasBg before drawing the intersection.
+    // Filling only the outside strips left a gray 1px line at the source
+    // boundary: the strip fill and the intersection are both drawn at
+    // fractional dest offsets, so edge pixels composite at partial alpha
+    // over transparency, and the later resample + WebP encode turns that
+    // alpha dip into a visible gray seam. A full opaque underfill means
+    // the boundary only ever blends image-edge color with canvasBg.
+    // Trade-off: in this larger-than-image mode, genuinely transparent
+    // source pixels are also underfilled with canvasBg (desired for the
+    // badge workflow). When the frame is fully inside the image, no fill
+    // is applied and source transparency is preserved exactly.
     const inter = exportIntersection(cropImg, img.naturalWidth, img.naturalHeight, sw, sh);
+    const frameOutside = cropImg.x < -0.01 || cropImg.y < -0.01 ||
+      cropImg.x + cropImg.w > img.naturalWidth + 0.01 ||
+      cropImg.y + cropImg.h > img.naturalHeight + 0.01;
     rawCtx.fillStyle = canvasBg;
-    if(!inter){
+    if(!inter || frameOutside){
       rawCtx.fillRect(0, 0, sw, sh);
-    } else {
-      if(inter.dy > 0) rawCtx.fillRect(0, 0, sw, inter.dy);
-      if(inter.dy + inter.dh < sh) rawCtx.fillRect(0, inter.dy + inter.dh, sw, sh - inter.dy - inter.dh);
-      if(inter.dx > 0) rawCtx.fillRect(0, inter.dy, inter.dx, inter.dh);
-      if(inter.dx + inter.dw < sw) rawCtx.fillRect(inter.dx + inter.dw, inter.dy, sw - inter.dx - inter.dw, inter.dh);
+    }
+    if(inter){
       rawCtx.drawImage(img, inter.sx, inter.sy, inter.sw2, inter.sh2,
         inter.dx, inter.dy, inter.dw, inter.dh);
     }
@@ -1300,6 +1320,12 @@
       const rctx = rc.getContext('2d');
       rctx.imageSmoothingEnabled = true;
       rctx.imageSmoothingQuality = 'high';
+      // Same seam guard as above: a rotated draw at a fractional center
+      // (odd dimensions) would blend edges against transparency.
+      if(frameOutside){
+        rctx.fillStyle = canvasBg;
+        rctx.fillRect(0, 0, rc.width, rc.height);
+      }
       rctx.translate(rc.width/2, rc.height/2);
       rctx.rotate(steps * Math.PI/2);
       rctx.drawImage(raw, -sw/2, -sh/2);
@@ -1321,9 +1347,13 @@
       outCtx.beginPath();
       outCtx.ellipse(pxW/2, pxH/2, pxW/2, pxH/2, 0, 0, Math.PI*2);
       outCtx.clip();
-    } else if(saveFormat === 'jpeg'){
-      // JPEG has no alpha: canvasBg under transparent source pixels
-      // (consistent with the outside-image fill above; PNG/WebP keep alpha).
+    }
+    if(frameOutside || saveFormat === 'jpeg'){
+      // Underfill before the resample so its filter footprint at the
+      // source boundary never mixes with transparency (gray seam).
+      // In circle mode the clip above confines this to the ellipse
+      // interior; corners stay transparent. JPEG always needs it (no
+      // alpha). Frame-inside PNG/WebP keeps source alpha untouched.
       outCtx.fillStyle = canvasBg;
       outCtx.fillRect(0,0,pxW,pxH);
     }
