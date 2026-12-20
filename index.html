@@ -234,7 +234,7 @@
     <button class="active" data-shape="rect"><span class="glyph"></span>四角</button>
     <button data-shape="circle"><span class="glyph circle"></span>丸</button>
   </div>
-  <div class="shape-note" id="shapeNote">丸のときは、丸の内側だけを透明背景のPNG／WebPで保存します（JPEGは透明色に非対応のため選択できません）</div>
+  <div class="shape-note" id="shapeNote">丸のときは、丸の内側だけを透明背景のPNG／WebPで保存します（JPEGは透明色に非対応のため選択できません）。枠を画像の外まで広げると、外側はキャンバス色で塗りつぶされます</div>
 
   <h2>サイズ</h2>
   <div class="mode-toggle" id="sizeModeToggle">
@@ -423,72 +423,81 @@
   }
 
   // --- pinch-inside-frame resize math (pure; unit-checked in Node) ---
-  // Clamp a pinch scale factor: growth stops at the image size, shrinking
-  // stops at a 20px minimum on each side. A frame already larger than the
-  // image simply cannot grow further (no jump-shrink).
+  // Clamp a pinch scale factor: the frame may grow beyond the image (round
+  // can-badge crops are larger than the source, with the surround filled
+  // with canvasBg), up to a generous 4x the image size per side so values
+  // cannot run away. Shrinking stops at a 20px minimum on each side.
+  const MAX_FRAME_SCALE = 4;
   function clampPinchFactor(w, h, factor, imgW, imgH){
     if(!isFinite(factor) || factor <= 0) return 1;
     if(factor > 1){
-      const maxFactor = Math.min(imgW / w, imgH / h);
+      const maxFactor = Math.min(MAX_FRAME_SCALE * imgW / w, MAX_FRAME_SCALE * imgH / h);
       return Math.min(factor, Math.max(1, maxFactor));
     }
     const minFactor = Math.max(20 / w, 20 / h);
     return Math.max(factor, Math.min(1, minFactor));
   }
 
-  // Scale a crop rect {x,y,w,h} (image-space) around its center by factor,
-  // clamped as above, then keep it inside the image bounds when it fits.
-  // Uniform scaling preserves the aspect ratio, so a locked preset holds.
+  // Scale a crop rect {x,y,w,h} (image-space) around its center by factor.
+  // The frame may extend beyond the image on any side; only the size caps
+  // in clampPinchFactor apply. Uniform scaling preserves aspect ratio.
   function applyPinchScale(crop, factor, imgW, imgH){
     const f = clampPinchFactor(crop.w, crop.h, factor, imgW, imgH);
     const cx = crop.x + crop.w/2, cy = crop.y + crop.h/2;
     const w = crop.w * f, h = crop.h * f;
-    const x = cx - w/2, y = cy - h/2;
-    return clampCropToImage({ x, y, w, h }, imgW, imgH);
+    return { x: cx - w/2, y: cy - h/2, w, h };
   }
 
-  // --- crop-frame bounds clamping (pure; unit-checked in Node) ---
-  // The frame must never extend beyond the source image: outside-image area
-  // is invisible in preview when canvasBg matches the image background, and
-  // drawImage source-clipping would export flat missing chords. Shrink
-  // (preserving aspect) if larger than the image, then clamp position inside.
-  function clampCropToImage(crop, imgW, imgH){
+  // --- crop-frame size limits (pure; unit-checked in Node) ---
+  // The frame MAY extend beyond the source image and be larger than it
+  // (round can-badge making: crop bigger than the image, outside-image
+  // area filled with canvasBg in preview and export). The only limits are
+  // a 20px minimum side (enforced by the resize paths) and a generous
+  // maximum of MAX_FRAME_SCALE x the image size per side.
+  function limitCropSize(crop, imgW, imgH){
     if(!crop || !(imgW > 0) || !(imgH > 0)) return crop;
     let w = Math.max(1, crop.w), h = Math.max(1, crop.h);
-    const scale = Math.min(1, imgW / w, imgH / h);
+    const scale = Math.min(1, MAX_FRAME_SCALE * imgW / w, MAX_FRAME_SCALE * imgH / h);
     w *= scale; h *= scale;
-    const x = Math.min(Math.max(crop.x, 0), imgW - w);
-    const y = Math.min(Math.max(crop.y, 0), imgH - h);
-    return { x, y, w, h };
+    return { x: crop.x, y: crop.y, w, h };
   }
 
-  // Corner-drag resize from a fixed anchor, clamped so the frame stops at
-  // the image edges instead of sliding: growth is limited by the room from
-  // the anchor to the edge in the drag direction (aspect ratio preserved).
+  // Move the frame by an image-space delta. It may go fully outside the
+  // image; the origin is only bounded to +-MAX_FRAME_SCALE image sizes so
+  // the frame cannot be dragged irretrievably far away.
+  function moveCrop(crop, dx, dy, imgW, imgH){
+    const limX = MAX_FRAME_SCALE * imgW, limY = MAX_FRAME_SCALE * imgH;
+    return {
+      x: Math.min(Math.max(crop.x + dx, -limX), limX),
+      y: Math.min(Math.max(crop.y + dy, -limY), limY),
+      w: crop.w, h: crop.h
+    };
+  }
+
+  // Corner-drag resize from a fixed anchor (which may itself be outside
+  // the image). Growth past the image edges is allowed up to the
+  // MAX_FRAME_SCALE size cap; aspect ratio is preserved, 20px minimum.
   function resizeCropFromAnchor(anchor, pImg, ratio, imgW, imgH){
-    const ax = Math.min(Math.max(anchor.x, 0), imgW);
-    const ay = Math.min(Math.max(anchor.y, 0), imgH);
-    const dx = pImg.x - ax, dy = pImg.y - ay;
+    const dx = pImg.x - anchor.x, dy = pImg.y - anchor.y;
     const signX = dx < 0 ? -1 : 1;
     const signY = dy < 0 ? -1 : 1;
-    const maxW = signX < 0 ? ax : imgW - ax;
-    const maxH = signY < 0 ? ay : imgH - ay;
-    const allowedW = Math.max(1, Math.min(maxW, maxH * ratio));
+    const allowedW = Math.max(1, Math.min(MAX_FRAME_SCALE * imgW, MAX_FRAME_SCALE * imgH * ratio));
     let w = Math.max(Math.abs(dx), Math.abs(dy) * ratio);
     w = Math.min(Math.max(w, Math.min(20, allowedW)), allowedW);
     const h = w / ratio;
     return {
-      x: signX < 0 ? ax - w : ax,
-      y: signY < 0 ? ay - h : ay,
+      x: signX < 0 ? anchor.x - w : anchor.x,
+      y: signY < 0 ? anchor.y - h : anchor.y,
       w, h
     };
   }
 
-  // Defensive export geometry (pure): intersection of the crop rect with the
-  // image, mapped to destination pixels in the sw x sh export canvas. The
-  // caller fills everything outside this dest rect with canvasBg, so even a
-  // frame that somehow extends outside the image exports complete (no flat
-  // chords, no shifted content). Returns null if there is no overlap.
+  // Export geometry (pure): intersection of the crop rect with the image,
+  // mapped to destination pixels in the sw x sh export canvas. The caller
+  // fills everything outside this dest rect with canvasBg, so a frame
+  // larger than the image (can-badge crop) exports complete with a
+  // background-filled surround -- no flat chords, no shifted content.
+  // Returns null if there is no overlap (frame fully outside the image).
   function exportIntersection(crop, imgW, imgH, sw, sh){
     const sx = Math.max(0, crop.x), sy = Math.max(0, crop.y);
     const ex = Math.min(imgW, crop.x + crop.w), ey = Math.min(imgH, crop.y + crop.h);
@@ -534,6 +543,29 @@
 
     if(withOverlay && cropImg){
       const b = cropScreenBounds();
+
+      // The whole canvas is already filled with canvasBg, so frame area
+      // outside the image previews in the exact export fill color. When
+      // the frame extends beyond the image, outline the image boundary
+      // with a dashed line so the image edge stays discernible even when
+      // canvasBg matches the image background.
+      if(hasImage && (cropImg.x < 0 || cropImg.y < 0 ||
+          cropImg.x + cropImg.w > img.naturalWidth ||
+          cropImg.y + cropImg.h > img.naturalHeight)){
+        const c1 = imgToScreenPoint({ x: 0, y: 0 });
+        const c2 = imgToScreenPoint({ x: img.naturalWidth, y: img.naturalHeight });
+        const ix = Math.min(c1.x, c2.x), iy = Math.min(c1.y, c2.y);
+        const iw = Math.abs(c2.x - c1.x), ih = Math.abs(c2.y - c1.y);
+        targetCtx.save();
+        targetCtx.setTransform(1,0,0,1,0,0);
+        targetCtx.globalCompositeOperation = 'difference';
+        targetCtx.strokeStyle = '#ffffff';
+        targetCtx.lineWidth = 1;
+        targetCtx.setLineDash([6, 4]);
+        targetCtx.strokeRect(Math.round(ix)+0.5, Math.round(iy)+0.5,
+          Math.max(1, Math.round(iw)-1), Math.max(1, Math.round(ih)-1));
+        targetCtx.restore();
+      }
       targetCtx.save();
       targetCtx.setTransform(1,0,0,1,0,0);
       targetCtx.globalCompositeOperation = 'difference';
@@ -655,7 +687,6 @@
       btn.classList.add('active');
       aspectW = parseFloat(btn.dataset.w);
       aspectH = parseFloat(btn.dataset.h);
-      if(cropImg && hasImage) cropImg = clampCropToImage(cropImg, img.naturalWidth, img.naturalHeight);
       recomputeFromMode('ratio');
       render();
     });
@@ -812,7 +843,7 @@
     }
     const centerScreen = { x: canvas.width/2, y: canvas.height/2 };
     const centerImg = screenToImgPoint(centerScreen);
-    cropImg = clampCropToImage({
+    cropImg = limitCropSize({
       x: centerImg.x - pxW/2,
       y: centerImg.y - pxH/2,
       w: pxW,
@@ -927,9 +958,7 @@
       // Moves the selection in IMAGE-SPACE, converting the screen drag via the
       // current view transform so it still feels like dragging on screen.
       const d = screenToImgVector(newPos.x - prevPos.x, newPos.y - prevPos.y);
-      cropImg = clampCropToImage(
-        { x: cropImg.x + d.x, y: cropImg.y + d.y, w: cropImg.w, h: cropImg.h },
-        img.naturalWidth, img.naturalHeight);
+      cropImg = moveCrop(cropImg, d.x, d.y, img.naturalWidth, img.naturalHeight);
       render();
 
     } else if(gesture.type === 'rect-resize'){
@@ -979,8 +1008,8 @@
 
     } else if(gesture.type === 'rect-pinch'){
       // Pinch inside the frame: scale the frame around its center
-      // (uniform, so a locked aspect ratio is preserved), clamped to the
-      // image bounds / 20px minimum. A clear twist instead rotates the
+      // (uniform, so a locked aspect ratio is preserved); it may grow
+      // beyond the image up to the 4x cap, 20px minimum. A clear twist instead rotates the
       // frame 90° as before. Mode lock: whichever intent shows first
       // (scale change >8% vs twist >~20°) wins for this gesture, so a
       // pinch never accidentally triggers rotation and vice versa.
@@ -1071,7 +1100,7 @@
     if(!cropImg) return;
     const cx = cropImg.x + cropImg.w/2, cy = cropImg.y + cropImg.h/2;
     const nw = cropImg.h, nh = cropImg.w;
-    cropImg = clampCropToImage(
+    cropImg = limitCropSize(
       { x: cx - nw/2, y: cy - nh/2, w: nw, h: nh },
       img.naturalWidth, img.naturalHeight);
     syncSizeFieldsFromCrop();
@@ -1239,14 +1268,14 @@
     const rawCtx = raw.getContext('2d');
     rawCtx.imageSmoothingEnabled = true;
     rawCtx.imageSmoothingQuality = 'high';
-    // Defensive: draw only the crop/image intersection at its correct dest
-    // offset and fill the rest with canvasBg. The frame is clamped inside
-    // the image everywhere it changes, so normally this is the full rect;
-    // if it ever extended outside, the export stays complete (in circle
-    // mode the fill lands inside the ellipse clip; corners stay
-    // transparent) instead of flat missing chords / shifted content.
-    // Filling only the outside-image strips preserves real transparency
-    // of the source image itself.
+    // Draw only the crop/image intersection at its correct dest offset and
+    // fill the rest with canvasBg. The frame may be larger than the image
+    // (can-badge crop), so this is the primary path: the outside-image
+    // surround exports filled with the background color (in circle mode
+    // the fill lands inside the ellipse clip; corners stay transparent),
+    // with no flat missing chords / shifted content. Filling only the
+    // outside-image strips preserves real transparency of the source
+    // image itself.
     const inter = exportIntersection(cropImg, img.naturalWidth, img.naturalHeight, sw, sh);
     rawCtx.fillStyle = canvasBg;
     if(!inter){
