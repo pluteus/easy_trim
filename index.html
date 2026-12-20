@@ -443,10 +443,63 @@
     const f = clampPinchFactor(crop.w, crop.h, factor, imgW, imgH);
     const cx = crop.x + crop.w/2, cy = crop.y + crop.h/2;
     const w = crop.w * f, h = crop.h * f;
-    let x = cx - w/2, y = cy - h/2;
-    if(w <= imgW) x = Math.min(Math.max(x, 0), imgW - w);
-    if(h <= imgH) y = Math.min(Math.max(y, 0), imgH - h);
+    const x = cx - w/2, y = cy - h/2;
+    return clampCropToImage({ x, y, w, h }, imgW, imgH);
+  }
+
+  // --- crop-frame bounds clamping (pure; unit-checked in Node) ---
+  // The frame must never extend beyond the source image: outside-image area
+  // is invisible in preview when canvasBg matches the image background, and
+  // drawImage source-clipping would export flat missing chords. Shrink
+  // (preserving aspect) if larger than the image, then clamp position inside.
+  function clampCropToImage(crop, imgW, imgH){
+    if(!crop || !(imgW > 0) || !(imgH > 0)) return crop;
+    let w = Math.max(1, crop.w), h = Math.max(1, crop.h);
+    const scale = Math.min(1, imgW / w, imgH / h);
+    w *= scale; h *= scale;
+    const x = Math.min(Math.max(crop.x, 0), imgW - w);
+    const y = Math.min(Math.max(crop.y, 0), imgH - h);
     return { x, y, w, h };
+  }
+
+  // Corner-drag resize from a fixed anchor, clamped so the frame stops at
+  // the image edges instead of sliding: growth is limited by the room from
+  // the anchor to the edge in the drag direction (aspect ratio preserved).
+  function resizeCropFromAnchor(anchor, pImg, ratio, imgW, imgH){
+    const ax = Math.min(Math.max(anchor.x, 0), imgW);
+    const ay = Math.min(Math.max(anchor.y, 0), imgH);
+    const dx = pImg.x - ax, dy = pImg.y - ay;
+    const signX = dx < 0 ? -1 : 1;
+    const signY = dy < 0 ? -1 : 1;
+    const maxW = signX < 0 ? ax : imgW - ax;
+    const maxH = signY < 0 ? ay : imgH - ay;
+    const allowedW = Math.max(1, Math.min(maxW, maxH * ratio));
+    let w = Math.max(Math.abs(dx), Math.abs(dy) * ratio);
+    w = Math.min(Math.max(w, Math.min(20, allowedW)), allowedW);
+    const h = w / ratio;
+    return {
+      x: signX < 0 ? ax - w : ax,
+      y: signY < 0 ? ay - h : ay,
+      w, h
+    };
+  }
+
+  // Defensive export geometry (pure): intersection of the crop rect with the
+  // image, mapped to destination pixels in the sw x sh export canvas. The
+  // caller fills everything outside this dest rect with canvasBg, so even a
+  // frame that somehow extends outside the image exports complete (no flat
+  // chords, no shifted content). Returns null if there is no overlap.
+  function exportIntersection(crop, imgW, imgH, sw, sh){
+    const sx = Math.max(0, crop.x), sy = Math.max(0, crop.y);
+    const ex = Math.min(imgW, crop.x + crop.w), ey = Math.min(imgH, crop.y + crop.h);
+    if(ex <= sx || ey <= sy) return null;
+    return {
+      sx, sy, sw2: ex - sx, sh2: ey - sy,
+      dx: (sx - crop.x) / crop.w * sw,
+      dy: (sy - crop.y) / crop.h * sh,
+      dw: (ex - sx) / crop.w * sw,
+      dh: (ey - sy) / crop.h * sh
+    };
   }
 
   function normalizeDeg(deg){
@@ -602,7 +655,9 @@
       btn.classList.add('active');
       aspectW = parseFloat(btn.dataset.w);
       aspectH = parseFloat(btn.dataset.h);
+      if(cropImg && hasImage) cropImg = clampCropToImage(cropImg, img.naturalWidth, img.naturalHeight);
       recomputeFromMode('ratio');
+      render();
     });
   });
 
@@ -757,12 +812,12 @@
     }
     const centerScreen = { x: canvas.width/2, y: canvas.height/2 };
     const centerImg = screenToImgPoint(centerScreen);
-    cropImg = {
+    cropImg = clampCropToImage({
       x: centerImg.x - pxW/2,
       y: centerImg.y - pxH/2,
       w: pxW,
       h: pxH
-    };
+    }, img.naturalWidth, img.naturalHeight);
     document.getElementById('saveItem').disabled = false;
     closeSettingsPanel();
     setHint('内部ドラッグで移動 ・ 角ドラッグ／枠内ピンチでリサイズ ・ ツイストで回転', true);
@@ -872,22 +927,15 @@
       // Moves the selection in IMAGE-SPACE, converting the screen drag via the
       // current view transform so it still feels like dragging on screen.
       const d = screenToImgVector(newPos.x - prevPos.x, newPos.y - prevPos.y);
-      cropImg.x += d.x; cropImg.y += d.y;
+      cropImg = clampCropToImage(
+        { x: cropImg.x + d.x, y: cropImg.y + d.y, w: cropImg.w, h: cropImg.h },
+        img.naturalWidth, img.naturalHeight);
       render();
 
     } else if(gesture.type === 'rect-resize'){
-      const a = gesture.anchor;
       const pImg = screenToImgPoint(newPos);
-      const dx = pImg.x - a.x, dy = pImg.y - a.y;
-      const ratio = gesture.ratio;
-      let w = Math.max(Math.abs(dx), Math.abs(dy)*ratio);
-      w = Math.max(20, w);
-      let h = w / ratio;
-      const signX = dx < 0 ? -1 : 1;
-      const signY = dy < 0 ? -1 : 1;
-      cropImg.x = signX < 0 ? a.x - w : a.x;
-      cropImg.y = signY < 0 ? a.y - h : a.y;
-      cropImg.w = w; cropImg.h = h;
+      cropImg = resizeCropFromAnchor(gesture.anchor, pImg, gesture.ratio,
+        img.naturalWidth, img.naturalHeight);
       syncSizeFieldsFromCrop();
       render();
 
@@ -1023,8 +1071,9 @@
     if(!cropImg) return;
     const cx = cropImg.x + cropImg.w/2, cy = cropImg.y + cropImg.h/2;
     const nw = cropImg.h, nh = cropImg.w;
-    cropImg.x = cx - nw/2; cropImg.y = cy - nh/2;
-    cropImg.w = nw; cropImg.h = nh;
+    cropImg = clampCropToImage(
+      { x: cx - nw/2, y: cy - nh/2, w: nw, h: nh },
+      img.naturalWidth, img.naturalHeight);
     syncSizeFieldsFromCrop();
     render();
   }
@@ -1190,7 +1239,26 @@
     const rawCtx = raw.getContext('2d');
     rawCtx.imageSmoothingEnabled = true;
     rawCtx.imageSmoothingQuality = 'high';
-    rawCtx.drawImage(img, cropImg.x, cropImg.y, cropImg.w, cropImg.h, 0, 0, sw, sh);
+    // Defensive: draw only the crop/image intersection at its correct dest
+    // offset and fill the rest with canvasBg. The frame is clamped inside
+    // the image everywhere it changes, so normally this is the full rect;
+    // if it ever extended outside, the export stays complete (in circle
+    // mode the fill lands inside the ellipse clip; corners stay
+    // transparent) instead of flat missing chords / shifted content.
+    // Filling only the outside-image strips preserves real transparency
+    // of the source image itself.
+    const inter = exportIntersection(cropImg, img.naturalWidth, img.naturalHeight, sw, sh);
+    rawCtx.fillStyle = canvasBg;
+    if(!inter){
+      rawCtx.fillRect(0, 0, sw, sh);
+    } else {
+      if(inter.dy > 0) rawCtx.fillRect(0, 0, sw, inter.dy);
+      if(inter.dy + inter.dh < sh) rawCtx.fillRect(0, inter.dy + inter.dh, sw, sh - inter.dy - inter.dh);
+      if(inter.dx > 0) rawCtx.fillRect(0, inter.dy, inter.dx, inter.dh);
+      if(inter.dx + inter.dw < sw) rawCtx.fillRect(inter.dx + inter.dw, inter.dy, sw - inter.dx - inter.dw, inter.dh);
+      rawCtx.drawImage(img, inter.sx, inter.sy, inter.sw2, inter.sh2,
+        inter.dx, inter.dy, inter.dw, inter.dh);
+    }
 
     // 2) Re-apply whatever view rotation was in effect when the crop was framed,
     //    so the saved result matches what was previewed on screen.
@@ -1224,8 +1292,10 @@
       outCtx.beginPath();
       outCtx.ellipse(pxW/2, pxH/2, pxW/2, pxH/2, 0, 0, Math.PI*2);
       outCtx.clip();
-    } else if(saveFormat !== 'png'){
-      outCtx.fillStyle = '#ffffff';
+    } else if(saveFormat === 'jpeg'){
+      // JPEG has no alpha: canvasBg under transparent source pixels
+      // (consistent with the outside-image fill above; PNG/WebP keep alpha).
+      outCtx.fillStyle = canvasBg;
       outCtx.fillRect(0,0,pxW,pxH);
     }
     outCtx.drawImage(oriented, 0, 0, oriented.width, oriented.height, 0, 0, pxW, pxH);
