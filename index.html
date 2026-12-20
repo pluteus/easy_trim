@@ -234,7 +234,7 @@
     <button class="active" data-shape="rect"><span class="glyph"></span>四角</button>
     <button data-shape="circle"><span class="glyph circle"></span>丸</button>
   </div>
-  <div class="shape-note" id="shapeNote">丸のときは、丸の内側だけを透明背景のPNGで保存します</div>
+  <div class="shape-note" id="shapeNote">丸のときは、丸の内側だけを透明背景のPNG／WebPで保存します（JPEGは透明色に非対応のため選択できません）</div>
 
   <h2>サイズ</h2>
   <div class="mode-toggle" id="sizeModeToggle">
@@ -412,6 +412,43 @@
     return { x:minX, y:minY, w:maxX-minX, h:maxY-minY };
   }
 
+  // Screen-space centers of the four corner resize handles for a bounds rect.
+  function cornerHandlePoints(b){
+    return [
+      { x: b.x,       y: b.y },
+      { x: b.x + b.w, y: b.y },
+      { x: b.x,       y: b.y + b.h },
+      { x: b.x + b.w, y: b.y + b.h },
+    ];
+  }
+
+  // --- pinch-inside-frame resize math (pure; unit-checked in Node) ---
+  // Clamp a pinch scale factor: growth stops at the image size, shrinking
+  // stops at a 20px minimum on each side. A frame already larger than the
+  // image simply cannot grow further (no jump-shrink).
+  function clampPinchFactor(w, h, factor, imgW, imgH){
+    if(!isFinite(factor) || factor <= 0) return 1;
+    if(factor > 1){
+      const maxFactor = Math.min(imgW / w, imgH / h);
+      return Math.min(factor, Math.max(1, maxFactor));
+    }
+    const minFactor = Math.max(20 / w, 20 / h);
+    return Math.max(factor, Math.min(1, minFactor));
+  }
+
+  // Scale a crop rect {x,y,w,h} (image-space) around its center by factor,
+  // clamped as above, then keep it inside the image bounds when it fits.
+  // Uniform scaling preserves the aspect ratio, so a locked preset holds.
+  function applyPinchScale(crop, factor, imgW, imgH){
+    const f = clampPinchFactor(crop.w, crop.h, factor, imgW, imgH);
+    const cx = crop.x + crop.w/2, cy = crop.y + crop.h/2;
+    const w = crop.w * f, h = crop.h * f;
+    let x = cx - w/2, y = cy - h/2;
+    if(w <= imgW) x = Math.min(Math.max(x, 0), imgW - w);
+    if(h <= imgH) y = Math.min(Math.max(y, 0), imgH - h);
+    return { x, y, w, h };
+  }
+
   function normalizeDeg(deg){
     let a = deg % 360;
     if(a < 0) a += 360;
@@ -455,6 +492,32 @@
         targetCtx.stroke();
       } else {
         targetCtx.strokeRect(Math.round(b.x)+0.5, Math.round(b.y)+0.5, Math.round(b.w)-1, Math.round(b.h)-1);
+      }
+      targetCtx.restore();
+
+      // Corner resize handles. In circle mode the ellipse never reaches the
+      // bounding-rect corners, so without these the resize corners are
+      // invisible. Drawn in both modes for consistency: gold fill with a
+      // dark outline and a white inner edge, visible on any image.
+      targetCtx.save();
+      targetCtx.setTransform(1,0,0,1,0,0);
+      const hs = 15; // handle size (px, screen space)
+      for(const p of cornerHandlePoints(b)){
+        const hx = p.x - hs/2, hy = p.y - hs/2;
+        targetCtx.beginPath();
+        if(targetCtx.roundRect) targetCtx.roundRect(hx, hy, hs, hs, 4);
+        else targetCtx.rect(hx, hy, hs, hs);
+        targetCtx.fillStyle = '#e8c168';
+        targetCtx.fill();
+        targetCtx.lineWidth = 2.5;
+        targetCtx.strokeStyle = 'rgba(13,13,15,0.9)';
+        targetCtx.stroke();
+        targetCtx.beginPath();
+        if(targetCtx.roundRect) targetCtx.roundRect(hx+2.5, hy+2.5, hs-5, hs-5, 2.5);
+        else targetCtx.rect(hx+2.5, hy+2.5, hs-5, hs-5);
+        targetCtx.lineWidth = 1.2;
+        targetCtx.strokeStyle = 'rgba(255,255,255,0.95)';
+        targetCtx.stroke();
       }
       targetCtx.restore();
     }
@@ -646,7 +709,8 @@
   const qualityLabel = document.getElementById('qualityLabel');
   fmtButtons.forEach(btn=>{
     btn.addEventListener('click', ()=>{
-      if(cropShape === 'circle' && btn.dataset.fmt !== 'png') return;
+      // Circle mode needs alpha: PNG and WebP are fine, JPEG is not.
+      if(cropShape === 'circle' && btn.dataset.fmt === 'jpeg') return;
       fmtButtons.forEach(b=>b.classList.remove('active'));
       btn.classList.add('active');
       format = btn.dataset.fmt;
@@ -658,7 +722,7 @@
     qualityLabel.textContent = Math.round(quality*100) + '%';
   });
 
-  // crop shape buttons （四角／丸） -- 丸 forces transparent PNG export
+  // crop shape buttons （四角／丸） -- 丸 exports transparent PNG/WebP (no JPEG)
   const shapeButtons = Array.from(document.querySelectorAll('#shapeRow button'));
   const shapeNote = document.getElementById('shapeNote');
   function applyShapeUI(){
@@ -666,14 +730,13 @@
     const circle = cropShape === 'circle';
     shapeNote.classList.toggle('show', circle);
     fmtButtons.forEach(b=>{
-      const locked = circle && b.dataset.fmt !== 'png';
-      b.disabled = locked;
-      if(circle) b.classList.toggle('active', b.dataset.fmt === 'png');
+      b.disabled = circle && b.dataset.fmt === 'jpeg';
     });
-    if(circle){
+    if(circle && format === 'jpeg'){
       format = 'png';
-      qualityRow.classList.remove('show');
+      fmtButtons.forEach(b=>b.classList.toggle('active', b.dataset.fmt === 'png'));
     }
+    qualityRow.classList.toggle('show', format !== 'png');
     render();
   }
   shapeButtons.forEach(btn=>{
@@ -702,7 +765,7 @@
     };
     document.getElementById('saveItem').disabled = false;
     closeSettingsPanel();
-    setHint('内部をドラッグで移動 ・ 角をドラッグでリサイズ ・ 2本指ツイストで回転', true);
+    setHint('内部ドラッグで移動 ・ 角ドラッグ／枠内ピンチでリサイズ ・ ツイストで回転', true);
     render();
   });
 
@@ -759,7 +822,20 @@
   function startDoubleGesture(context){
     const ids = Array.from(pointers.keys());
     const p1 = pointers.get(ids[0]), p2 = pointers.get(ids[1]);
-    if(context === 'rect'){
+    // Both fingers starting inside the frame => pinch resizes the frame
+    // (with twist-to-rotate still available; see mode lock in pointermove).
+    // Otherwise the previous behavior stands: first finger in the frame
+    // twists the frame, first finger outside zooms/rotates the view.
+    const bothInside = cropImg &&
+      hitTestRect(p1).zone !== 'outside' &&
+      hitTestRect(p2).zone !== 'outside';
+    if(bothInside){
+      gesture = {
+        type:'rect-pinch', ids, ctx:'rect',
+        prevDist: dist(p1,p2), prevAngle: angle(p1,p2),
+        accum:0, totalScale:1, mode:null
+      };
+    } else if(context === 'rect'){
       gesture = { type:'rect-rotate', ids, prevAngle: angle(p1,p2), accum:0, ctx:'rect' };
     } else {
       gesture = { type:'canvas-zoom-rotate', ids, prevDist: dist(p1,p2), prevAngle: angle(p1,p2), prevMid: midpoint(p1,p2), accum:0, ctx:'canvas' };
@@ -852,6 +928,46 @@
       gesture.prevAngle = a;
       gesture.prevMid = mid;
       render();
+
+    } else if(gesture.type === 'rect-pinch'){
+      // Pinch inside the frame: scale the frame around its center
+      // (uniform, so a locked aspect ratio is preserved), clamped to the
+      // image bounds / 20px minimum. A clear twist instead rotates the
+      // frame 90° as before. Mode lock: whichever intent shows first
+      // (scale change >8% vs twist >~20°) wins for this gesture, so a
+      // pinch never accidentally triggers rotation and vice versa.
+      const ids = gesture.ids;
+      const p1 = pointers.get(ids[0]), p2 = pointers.get(ids[1]);
+      if(!p1 || !p2 || !cropImg) return;
+      const d = dist(p1,p2);
+      const a = angle(p1,p2);
+      let da = a - gesture.prevAngle;
+      while(da > Math.PI) da -= 2*Math.PI;
+      while(da < -Math.PI) da += 2*Math.PI;
+      gesture.accum += da;
+      const factor = gesture.prevDist > 0 ? d / gesture.prevDist : 1;
+      if(isFinite(factor) && factor > 0) gesture.totalScale *= factor;
+
+      if(!gesture.mode){
+        if(Math.abs(Math.log(gesture.totalScale)) > 0.08) gesture.mode = 'pinch';
+        else if(Math.abs(gesture.accum) > 0.35) gesture.mode = 'twist';
+      }
+
+      if(gesture.mode !== 'twist' && isFinite(factor) && factor > 0 && factor !== 1){
+        cropImg = applyPinchScale(cropImg, factor, img.naturalWidth, img.naturalHeight);
+        syncSizeFieldsFromCrop();
+        render();
+      }
+      if(gesture.mode === 'twist'){
+        const THRESH = Math.PI/4;
+        while(Math.abs(gesture.accum) >= THRESH){
+          const dir = gesture.accum > 0 ? 1 : -1;
+          rotateCropRect();
+          gesture.accum -= dir*(Math.PI/2);
+        }
+      }
+      gesture.prevDist = d;
+      gesture.prevAngle = a;
 
     } else if(gesture.type === 'rect-rotate'){
       // Swaps the selection's width/height around its own center (image-space).
@@ -1100,7 +1216,9 @@
     outCtx.imageSmoothingEnabled = true;
     outCtx.imageSmoothingQuality = 'high';
     const circle = cropShape === 'circle';
-    const saveFormat = circle ? 'png' : format;
+    // WebP carries alpha like PNG, so both keep transparent corners;
+    // JPEG has no alpha and falls back to PNG in circle mode.
+    const saveFormat = (circle && format === 'jpeg') ? 'png' : format;
     if(circle){
       // Only the ellipse interior is kept; corners stay transparent.
       outCtx.beginPath();

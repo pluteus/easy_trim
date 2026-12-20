@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dot-crop-v6';
+const CACHE_NAME = 'dot-crop-v7';
 const PRECACHE_URLS = [
   './',
   './index.html',
