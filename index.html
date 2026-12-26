@@ -167,6 +167,20 @@
 
   #fileInput{display:none;}
 
+  /* ---- drag & drop overlay ---- */
+  #dropOverlay{
+    position:fixed; inset:0; z-index:80; display:none;
+    align-items:center; justify-content:center;
+    background:rgba(13,13,15,0.72); pointer-events:none;
+  }
+  #dropOverlay.show{display:flex;}
+  #dropOverlay .drop-box{
+    border:2px dashed var(--accent); border-radius:18px;
+    padding:36px 44px; color:var(--accent); font-size:17px; font-weight:600;
+    background:rgba(22,22,25,0.86); text-align:center;
+  }
+  .ratio-btn.free{grid-column:1 / -1;}
+
   /* ---- right-click context menu ---- */
   .ctx-menu{
     position:fixed; z-index:70; background:var(--panel); border:1px solid var(--line);
@@ -196,7 +210,9 @@
 
 <canvas id="canvas"></canvas>
 
-<div id="hint">画像を読み込んでください</div>
+<div id="hint">画像を読み込んでください（ドラッグ＆ドロップも可）</div>
+
+<div id="dropOverlay"><div class="drop-box">画像をドロップして読み込み</div></div>
 
 <button id="fileBtn" class="corner-btn" aria-label="ファイル">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h4l2 2.2h8A1.5 1.5 0 0 1 21 7.7v10.8A1.5 1.5 0 0 1 19.5 20h-15A1.5 1.5 0 0 1 3 18.5v-13"/></svg>
@@ -224,9 +240,13 @@
     <button class="ratio-btn" data-w="1" data-h="1"><span class="shape" style="width:20px;height:20px;"></span>1:1</button>
     <button class="ratio-btn" data-w="3" data-h="4"><span class="shape" style="width:16.5px;height:22px;"></span>3:4</button>
     <button class="ratio-btn" data-w="4" data-h="3"><span class="shape" style="width:22px;height:16.5px;"></span>4:3</button>
+    <button class="ratio-btn" data-w="2" data-h="3"><span class="shape" style="width:14.7px;height:22px;"></span>2:3</button>
+    <button class="ratio-btn" data-w="3" data-h="2"><span class="shape" style="width:22px;height:14.7px;"></span>3:2</button>
     <button class="ratio-btn" data-w="9" data-h="16"><span class="shape" style="width:13px;height:22px;"></span>9:16</button>
     <button class="ratio-btn" data-w="16" data-h="9"><span class="shape" style="width:22px;height:12.4px;"></span>16:9</button>
-    <button class="ratio-btn" data-w="0" data-h="0">自由</button>
+    <button class="ratio-btn" data-w="9" data-h="21"><span class="shape" style="width:9.4px;height:22px;"></span>9:21</button>
+    <button class="ratio-btn" data-w="21" data-h="9"><span class="shape" style="width:22px;height:9.4px;"></span>21:9</button>
+    <button class="ratio-btn free" data-w="0" data-h="0">自由</button>
   </div>
 
   <h2>切り抜き形状</h2>
@@ -624,9 +644,12 @@
     closeFileMenu();
   });
 
-  fileInput.addEventListener('change', (e)=>{
-    const f = e.target.files && e.target.files[0];
+  function loadImageFile(f){
     if(!f) return;
+    if(f.type && !f.type.startsWith('image/')){
+      toast('画像ファイルではありません');
+      return;
+    }
     const url = URL.createObjectURL(f);
     const im = new Image();
     im.onload = ()=>{
@@ -639,8 +662,68 @@
       setHint('右上の設定でトリミング枠を作成してください', false);
       URL.revokeObjectURL(url);
     };
-    im.onerror = ()=>{ toast('画像を読み込めませんでした'); };
+    im.onerror = ()=>{
+      toast('画像を読み込めませんでした');
+      URL.revokeObjectURL(url);
+    };
     im.src = url;
+  }
+
+  fileInput.addEventListener('change', (e)=>{
+    const f = e.target.files && e.target.files[0];
+    loadImageFile(f);
+  });
+
+  // Drag & drop an image file anywhere in the browser window to load it
+  // (same as the Space version). preventDefault on dragover/drop also
+  // stops the browser from navigating away to the dropped file.
+  const dropOverlay = document.getElementById('dropOverlay');
+  let dragDepth = 0;
+  function dragHasFiles(e){
+    return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+  }
+  window.addEventListener('dragenter', (e)=>{
+    if(!dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.add('show');
+  });
+  window.addEventListener('dragover', (e)=>{
+    if(!dragHasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    dropOverlay.classList.add('show');
+  });
+  window.addEventListener('dragleave', (e)=>{
+    if(!dragHasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if(dragDepth === 0) dropOverlay.classList.remove('show');
+  });
+  window.addEventListener('drop', (e)=>{
+    if(!dragHasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.remove('show');
+    const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+    const f = files.find(file => file.type && file.type.startsWith('image/')) || files[0];
+    if(!f){
+      toast('画像ファイルではありません');
+      return;
+    }
+    closeFileMenu();
+    loadImageFile(f);
+  });
+
+  // Paste an image from the clipboard to load it, too (Space parity).
+  window.addEventListener('paste', (e)=>{
+    const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+    const item = items.find(it => it.kind === 'file' && it.type && it.type.startsWith('image/'));
+    if(!item) return;
+    const f = item.getAsFile();
+    if(!f) return;
+    e.preventDefault();
+    closeFileMenu();
+    loadImageFile(f);
   });
 
   // ---------------- top-left file menu ----------------
